@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import noxaluna_io as nio
 from noxaluna_runtime import HistorialInvalido, monitored, required, warning
 import time
 
@@ -32,13 +33,18 @@ def mencion(seccion):
             "allowed_mentions": {"roles": [ROLES[seccion]]}}
 
 def fetch(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "NoxalunaBot/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+    return nio.read(url, {"User-Agent": "NoxalunaBot/1.0"}, decode=json.loads)
+
+
+def lista(value):
+    if not isinstance(value, list):
+        raise ValueError()
+    return value
+
 
 def ofertas():
     data = fetch(f"https://store.steampowered.com/api/featuredcategories/?cc={CC}&l={LANG}")
-    items = data.get("specials", {}).get("items", [])
+    items = lista(data["specials"]["items"])
     vistos, out = set(), []
     for i in items:
         if i.get("discount_percent", 0) >= MIN_DISCOUNT and i["id"] not in vistos:
@@ -57,10 +63,9 @@ def detalles(appid):
 def gratis():
     import re
     url = "https://store.steampowered.com/search/results/?query&start=0&count=50&specials=1&maxprice=free&json=1&cc=mx&l=spanish"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    d = json.load(urllib.request.urlopen(req, timeout=30))
+    d = nio.read(url, {"User-Agent": "Mozilla/5.0"}, decode=json.loads)
     out = []
-    for it in d.get("items", []):
+    for it in lista(d["items"]):
         m = re.search(r"/apps/(\d+)/", it.get("logo", ""))
         if not m:
             continue
@@ -107,7 +112,7 @@ def eventos():
     d = fetch("https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=593110&count=20&maxlength=600")
     claves = ("sale", "fest", "rebajas", "festival")
     out = []
-    for n in d.get("appnews", {}).get("newsitems", []):
+    for n in lista(d["appnews"]["newsitems"]):
         if any(c in n["title"].lower() for c in claves) and n["date"] > __import__("time").time() - 7*86400:
             out.append(n)
     return out
@@ -124,7 +129,7 @@ def imagen_evento(n):
         try:
             req = urllib.request.Request(f"https://store.steampowered.com/sale/{temporada}{anio}",
                                          headers={"User-Agent": "Mozilla/5.0"})
-            html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore")
+            html = nio.read(req.full_url, dict(req.header_items()), timeout=10, op="imagen").decode("utf-8", "ignore")
             m = re.search(r'property="og:image" content="([^"]+)"', html)
             if m:
                 return m.group(1)
@@ -152,11 +157,13 @@ def _responde(url):
         started = time.monotonic()
         try:
             t0 = _t.time()
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            ok = urllib.request.urlopen(req, timeout=20).status in (200, 301, 302)
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent":"Mozilla/5.0"}), timeout=8) as resp:
+                ok = resp.status in (200, 301, 302)
             return ok, round(_t.time() - t0, 1)
         except Exception as exc:
             warning("sonda", exc, started, intento + 1)
+            if getattr(exc, "code", 0) == 429:
+                return None, None
             if intento == 0:
                 _t.sleep(5)
     return False, None
@@ -171,6 +178,8 @@ def estado_steam():
     resultado = {}
     for nombre, url in servicios.items():
         ok, seg = _responde(url)
+        if ok is None:
+            raise ValueError()
         resultado[nombre] = ok and (seg is None or seg < 5)
     # Servidores de conexion (CM) por centro de datos
     started = time.monotonic()
@@ -201,12 +210,13 @@ def main(run):
     token = None if run.dry else required("DISCORD_BOT_TOKEN")
     run.step("steam", "historial")
     path = Path("historial.json")
-    historial = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    historial = nio.load(path, list, mandatory=not run.dry)
     if not isinstance(historial, list) or not all(
         isinstance(h, dict) and isinstance(h.get("clave"), str) and h["clave"].strip()
         for h in historial
     ):
         raise HistorialInvalido()
+    delivery = nio.Delivery(run, "steam", token)
     vistos = {h["clave"] for h in historial}
     nuevas = []
     lote = []
@@ -215,8 +225,7 @@ def main(run):
             clave = f"oferta:{i['id']}:{i['discount_percent']}:{i.get('discount_expiration')}"
             if clave not in vistos:
                 nuevas.append((clave, i))
-        preparados = [embed(i) for _, i in nuevas]
-        lote = list(zip(nuevas, preparados))
+        lote = nuevas
     estado_clave = None
     cambio_estado = False
     with run.isolate("estado", "consultar"):
@@ -236,35 +245,22 @@ def main(run):
             clave = f"gratis:{i['id']}"
             if clave not in vistos:
                 gratis_nuevos.append((clave, i))
-    def enviar(seccion, e):
-        run.step(seccion, "discord")
-        body = json.dumps({**mencion(seccion), "embeds": [e]}).encode()
-        if run.dry:
-            run.preview += 1
-            run.log(result="simulado")
-            return
-        req = urllib.request.Request(
-            f"https://discord.com/api/v10/channels/{HILOS[seccion]}/messages",
-            data=body, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bot {token}",
-                     "User-Agent": "NoxalunaBot/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as response:
-            response.read()
-            run.sent += 1
-            run.log(http=response.status)
+    def enviar(seccion, clave, juego, e):
+        def registrar(message_id):
+            historial.append({"clave": clave, "juego": juego})
+            nio.save(path, historial)
+        delivery.send(HILOS[seccion], clave, {**mencion(seccion), "embeds": [e]}, registrar)
 
-    for (clave, i), e in lote:
-        with run.isolate("ofertas", "preparar_envio"):
-            enviar("ofertas", e)
-            historial.append({"clave": clave, "juego": i["name"]})
-    for clave, i in gratis_nuevos:
-        with run.isolate("gratis", "preparar_envio"):
-            enviar("gratis", embed(i, "Gratis para conservar"))
-            historial.append({"clave": clave, "juego": i["name"]})
-    for clave, n in eventos_nuevos:
-        with run.isolate("eventos", "preparar_envio"):
-            enviar("eventos", embed_evento(n))
-            historial.append({"clave": clave, "juego": n["title"]})
+    for seccion, lista_items in (("ofertas", lote), ("gratis", gratis_nuevos), ("eventos", eventos_nuevos)):
+        for clave, i in lista_items:
+            if clave in vistos:
+                continue
+            vistos.add(clave)
+            with run.isolate(seccion, "preparar_envio"):
+                if seccion == "eventos":
+                    enviar(seccion, clave, i["title"], embed_evento(i))
+                else:
+                    enviar(seccion, clave, i["name"], embed(i) if seccion == "ofertas" else embed(i, "Gratis para conservar"))
     if cambio_estado:
         caidos = caidos_ahora
         titulo = "Steam presenta fallas" if caidos else "Steam volvió a la normalidad"
@@ -272,14 +268,10 @@ def main(run):
         e = {"author": {"name": "Juego Hispano · Estado de Steam"}, "title": titulo,
              "description": desc, "color": 0xE63946 if caidos else 0x2A9D8F}
         with run.isolate("estado", "preparar_envio"):
-            enviar("estado", e)
-            historial.append({"clave": estado_clave, "juego": "Estado de Steam"})
-    elif estado_clave and estado_clave != ultimo_estado:
+            enviar("estado", estado_clave, "Estado de Steam", e)
+    elif estado_clave and estado_clave != ultimo_estado and not run.dry:
         historial.append({"clave": estado_clave, "juego": "Estado de Steam"})
-    if not run.dry:
-        run.step("steam", "guardar")
-        with path.open("w", encoding="utf-8") as f:
-            json.dump(historial, f, ensure_ascii=False, indent=2)
+        nio.save(path, historial)
 
 
 if __name__ == "__main__":
