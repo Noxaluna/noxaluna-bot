@@ -10,24 +10,25 @@ on:
         required: true
 
 concurrency:
-  group: noxaluna-main
+  group: noxaluna-bot-main
   cancel-in-progress: false
   queue: max
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  steam:
-    if: github.ref == 'refs/heads/main'
+  simular:
+    if: github.ref == 'refs/heads/main' && inputs.dry_run
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
+          persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Ejecutar Noxaluna Bot
@@ -35,6 +36,28 @@ jobs:
         working-directory: steam
         env:
           DRY_RUN: ${{ inputs.dry_run }}
+        run: python noxaluna_bot.py
+
+  steam:
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run
+    permissions:
+      contents: write
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Ejecutar Noxaluna Bot
+        id: proceso
+        working-directory: steam
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          NOX_GIT: "true"
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
         run: |
           status=0
