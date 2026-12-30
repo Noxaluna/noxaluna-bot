@@ -3,9 +3,7 @@ set -euo pipefail
 [[ "$(git branch --show-current)" == main ]]
 shopt -s nullglob
 case "$1" in
-  steam) candidates=(steam/historial.json) ;;
-  feed) candidates=(feed/feed_*.xml feed/history_*.json) ;;
-  publicador) candidates=(publicador/{historial,log_envios,rotacion_imagenes}.json publicador/logs/*.json) ;;
+  steam) candidates=(steam/{historial,pendientes_discord}.json) ;;
   *) exit 1 ;;
 esac
 files=()
